@@ -12,12 +12,23 @@
 (define-constant ERR_INVALID_AMOUNT (err u105))
 (define-constant ERR_INVALID_UNLOCK_HEIGHT (err u106))
 (define-constant ERR_CANNOT_GIFT_SELF (err u107))
+(define-constant ERR_SUBSCRIPTION_NOT_FOUND (err u108))
+(define-constant ERR_SUBSCRIPTION_ALREADY_ACTIVE (err u109))
+(define-constant ERR_SUBSCRIPTION_PAUSED (err u110))
+(define-constant ERR_SUBSCRIPTION_EXPIRED (err u111))
+(define-constant ERR_INVALID_INTERVAL (err u112))
+(define-constant ERR_INSUFFICIENT_FUNDS_FOR_SUBSCRIPTION (err u113))
+(define-constant ERR_SUBSCRIPTION_LIMIT_EXCEEDED (err u114))
+(define-constant ERR_CANNOT_SUBSCRIBE_TO_SELF (err u115))
 
 (define-fungible-token gift-token)
 
 (define-data-var next-gift-id uint u1)
 (define-data-var total-gifts-created uint u0)
 (define-data-var total-gifts-claimed uint u0)
+(define-data-var next-subscription-id uint u1)
+(define-data-var total-subscriptions-created uint u0)
+(define-data-var total-subscription-payments uint u0)
 
 (define-map gifts
   { gift-id: uint }
@@ -41,6 +52,34 @@
 (define-map gift-secrets
   { gift-id: uint }
   { secret-hash: (buff 32), requires-secret: bool }
+)
+
+(define-map subscriptions
+  { subscription-id: uint }
+  {
+    subscriber: principal,
+    recipient: principal,
+    amount: uint,
+    interval-blocks: uint,
+    total-payments: uint,
+    payments-made: uint,
+    next-payment-height: uint,
+    created-at: uint,
+    is-active: bool,
+    is-paused: bool,
+    subscription-type: (string-ascii 20),
+    message: (string-ascii 280)
+  }
+)
+
+(define-map subscription-balances
+  { subscription-id: uint }
+  { deposited-amount: uint, reserved-amount: uint }
+)
+
+(define-map user-subscription-count
+  { user: principal }
+  { created: uint, receiving: uint, active: uint }
 )
 
 (define-public (mint-tokens (amount uint) (recipient principal))
@@ -204,6 +243,212 @@
   )
 )
 
+(define-public (create-subscription
+  (recipient principal)
+  (amount uint)
+  (interval-blocks uint)
+  (total-payments uint)
+  (subscription-type (string-ascii 20))
+  (message (string-ascii 280))
+  (initial-deposit uint)
+)
+  (let (
+    (subscription-id (var-get next-subscription-id))
+    (current-height stacks-block-height)
+    (required-deposit (* amount total-payments))
+  )
+    (asserts! (not (is-eq tx-sender recipient)) ERR_CANNOT_SUBSCRIBE_TO_SELF)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> interval-blocks u0) ERR_INVALID_INTERVAL)
+    (asserts! (> total-payments u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= initial-deposit required-deposit) ERR_INSUFFICIENT_FUNDS_FOR_SUBSCRIPTION)
+    (asserts! (>= (ft-get-balance gift-token tx-sender) initial-deposit) ERR_INSUFFICIENT_BALANCE)
+    
+    (try! (ft-transfer? gift-token initial-deposit tx-sender (as-contract tx-sender)))
+    
+    (map-set subscriptions
+      { subscription-id: subscription-id }
+      {
+        subscriber: tx-sender,
+        recipient: recipient,
+        amount: amount,
+        interval-blocks: interval-blocks,
+        total-payments: total-payments,
+        payments-made: u0,
+        next-payment-height: (+ current-height interval-blocks),
+        created-at: current-height,
+        is-active: true,
+        is-paused: false,
+        subscription-type: subscription-type,
+        message: message
+      }
+    )
+    
+    (map-set subscription-balances
+      { subscription-id: subscription-id }
+      { deposited-amount: initial-deposit, reserved-amount: required-deposit }
+    )
+    
+    (update-user-subscription-count tx-sender true false)
+    (update-user-subscription-count recipient false false)
+    
+    (var-set next-subscription-id (+ subscription-id u1))
+    (var-set total-subscriptions-created (+ (var-get total-subscriptions-created) u1))
+    
+    (ok subscription-id)
+  )
+)
+
+(define-public (execute-subscription-payment (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (balance-info (unwrap! (map-get? subscription-balances { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (current-height stacks-block-height)
+  )
+    (asserts! (get is-active subscription) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (not (get is-paused subscription)) ERR_SUBSCRIPTION_PAUSED)
+    (asserts! (>= current-height (get next-payment-height subscription)) ERR_UNLOCK_CONDITIONS_NOT_MET)
+    (asserts! (< (get payments-made subscription) (get total-payments subscription)) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (>= (get deposited-amount balance-info) (get amount subscription)) ERR_INSUFFICIENT_FUNDS_FOR_SUBSCRIPTION)
+    
+    (let (
+      (new-payments-made (+ (get payments-made subscription) u1))
+      (new-next-payment-height (+ (get next-payment-height subscription) (get interval-blocks subscription)))
+      (new-deposited-amount (- (get deposited-amount balance-info) (get amount subscription)))
+      (is-final-payment (is-eq new-payments-made (get total-payments subscription)))
+    )
+      (try! (as-contract (ft-transfer? gift-token (get amount subscription) tx-sender (get recipient subscription))))
+      
+      (map-set subscriptions
+        { subscription-id: subscription-id }
+        (merge subscription {
+          payments-made: new-payments-made,
+          next-payment-height: new-next-payment-height,
+          is-active: (not is-final-payment)
+        })
+      )
+      
+      (map-set subscription-balances
+        { subscription-id: subscription-id }
+        (merge balance-info { deposited-amount: new-deposited-amount })
+      )
+      
+      (var-set total-subscription-payments (+ (var-get total-subscription-payments) u1))
+      
+      (ok {
+        payment-amount: (get amount subscription),
+        payments-remaining: (- (get total-payments subscription) new-payments-made),
+        subscription-completed: is-final-payment
+      })
+    )
+  )
+)
+
+(define-public (pause-subscription (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get subscriber subscription)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active subscription) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (not (get is-paused subscription)) ERR_SUBSCRIPTION_PAUSED)
+    
+    (map-set subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription { is-paused: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (resume-subscription (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (current-height stacks-block-height)
+  )
+    (asserts! (is-eq tx-sender (get subscriber subscription)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active subscription) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (get is-paused subscription) ERR_SUBSCRIPTION_ALREADY_ACTIVE)
+    
+    (map-set subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription {
+        is-paused: false,
+        next-payment-height: (+ current-height (get interval-blocks subscription))
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (cancel-subscription (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (balance-info (unwrap! (map-get? subscription-balances { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get subscriber subscription)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active subscription) ERR_SUBSCRIPTION_EXPIRED)
+    
+    (let (
+      (refund-amount (get deposited-amount balance-info))
+    )
+      (if (> refund-amount u0)
+        (try! (as-contract (ft-transfer? gift-token refund-amount tx-sender (get subscriber subscription))))
+        true
+      )
+      
+      (map-set subscriptions
+        { subscription-id: subscription-id }
+        (merge subscription { is-active: false })
+      )
+      
+      (map-set subscription-balances
+        { subscription-id: subscription-id }
+        (merge balance-info { deposited-amount: u0 })
+      )
+      
+      (ok refund-amount)
+    )
+  )
+)
+
+(define-public (top-up-subscription (subscription-id uint) (additional-amount uint))
+  (let (
+    (subscription (unwrap! (map-get? subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (balance-info (unwrap! (map-get? subscription-balances { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get subscriber subscription)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active subscription) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (> additional-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (ft-get-balance gift-token tx-sender) additional-amount) ERR_INSUFFICIENT_BALANCE)
+    
+    (try! (ft-transfer? gift-token additional-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set subscription-balances
+      { subscription-id: subscription-id }
+      (merge balance-info { deposited-amount: (+ (get deposited-amount balance-info) additional-amount) })
+    )
+    
+    (ok (+ (get deposited-amount balance-info) additional-amount))
+  )
+)
+
+(define-private (update-user-subscription-count (user principal) (is-subscriber bool) (is-activating bool))
+  (let (
+    (current-count (default-to { created: u0, receiving: u0, active: u0 } 
+                               (map-get? user-subscription-count { user: user })))
+  )
+    (map-set user-subscription-count
+      { user: user }
+      (if is-subscriber
+        (merge current-count { created: (+ (get created current-count) u1) })
+        (merge current-count { receiving: (+ (get receiving current-count) u1) })
+      )
+    )
+  )
+)
+
 (define-private (update-user-gift-count (user principal) (is-sender bool) (is-claim bool))
   (let (
     (current-count (default-to { sent: u0, received: u0, claimed: u0 } 
@@ -274,6 +519,65 @@
            (is-eq claimer (get recipient gift))
            (not (get claimed gift))
            (>= stacks-block-height (get unlock-height gift)))
+    false
+  )
+)
+
+(define-read-only (get-subscription (subscription-id uint))
+  (map-get? subscriptions { subscription-id: subscription-id })
+)
+
+(define-read-only (get-subscription-balance (subscription-id uint))
+  (map-get? subscription-balances { subscription-id: subscription-id })
+)
+
+(define-read-only (get-user-subscription-stats (user principal))
+  (default-to { created: u0, receiving: u0, active: u0 } 
+              (map-get? user-subscription-count { user: user }))
+)
+
+(define-read-only (get-subscription-stats)
+  {
+    total-subscriptions-created: (var-get total-subscriptions-created),
+    total-subscription-payments: (var-get total-subscription-payments),
+    next-subscription-id: (var-get next-subscription-id)
+  }
+)
+
+(define-read-only (is-subscription-payment-due (subscription-id uint))
+  (match (map-get? subscriptions { subscription-id: subscription-id })
+    subscription (and
+                   (get is-active subscription)
+                   (not (get is-paused subscription))
+                   (>= stacks-block-height (get next-payment-height subscription))
+                   (< (get payments-made subscription) (get total-payments subscription)))
+    false
+  )
+)
+
+(define-read-only (get-subscription-payment-info (subscription-id uint))
+  (match (map-get? subscriptions { subscription-id: subscription-id })
+    subscription (some {
+                   next-payment-height: (get next-payment-height subscription),
+                   payments-remaining: (- (get total-payments subscription) (get payments-made subscription)),
+                   amount-per-payment: (get amount subscription),
+                   is-active: (get is-active subscription),
+                   is-paused: (get is-paused subscription)
+                 })
+    none
+  )
+)
+
+(define-read-only (can-execute-subscription-payment (subscription-id uint))
+  (match (map-get? subscriptions { subscription-id: subscription-id })
+    subscription (match (map-get? subscription-balances { subscription-id: subscription-id })
+                   balance-info (and
+                                 (get is-active subscription)
+                                 (not (get is-paused subscription))
+                                 (>= stacks-block-height (get next-payment-height subscription))
+                                 (< (get payments-made subscription) (get total-payments subscription))
+                                 (>= (get deposited-amount balance-info) (get amount subscription)))
+                   false)
     false
   )
 )
