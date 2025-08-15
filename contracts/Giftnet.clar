@@ -20,6 +20,15 @@
 (define-constant ERR_INSUFFICIENT_FUNDS_FOR_SUBSCRIPTION (err u113))
 (define-constant ERR_SUBSCRIPTION_LIMIT_EXCEEDED (err u114))
 (define-constant ERR_CANNOT_SUBSCRIBE_TO_SELF (err u115))
+(define-constant ERR_POOL_NOT_FOUND (err u116))
+(define-constant ERR_POOL_ALREADY_FUNDED (err u117))
+(define-constant ERR_POOL_EXPIRED (err u118))
+(define-constant ERR_POOL_NOT_EXPIRED (err u119))
+(define-constant ERR_GOAL_ALREADY_REACHED (err u120))
+(define-constant ERR_NO_CONTRIBUTION_FOUND (err u121))
+(define-constant ERR_CANNOT_CREATE_POOL_FOR_SELF (err u122))
+(define-constant ERR_INVALID_GOAL_AMOUNT (err u123))
+(define-constant ERR_INVALID_DEADLINE (err u124))
 
 (define-fungible-token gift-token)
 
@@ -29,6 +38,9 @@
 (define-data-var next-subscription-id uint u1)
 (define-data-var total-subscriptions-created uint u0)
 (define-data-var total-subscription-payments uint u0)
+(define-data-var next-pool-id uint u1)
+(define-data-var total-pools-created uint u0)
+(define-data-var total-pools-funded uint u0)
 
 (define-map gifts
   { gift-id: uint }
@@ -80,6 +92,36 @@
 (define-map user-subscription-count
   { user: principal }
   { created: uint, receiving: uint, active: uint }
+)
+
+;; Gift pools for collaborative gifting
+(define-map gift-pools
+  { pool-id: uint }
+  {
+    creator: principal,
+    recipient: principal,
+    goal-amount: uint,
+    current-amount: uint,
+    deadline: uint,
+    created-at: uint,
+    is-funded: bool,
+    is-expired: bool,
+    contributor-count: uint,
+    pool-type: (string-ascii 20),
+    message: (string-ascii 280)
+  }
+)
+
+;; Track individual contributions to pools
+(define-map pool-contributions
+  { pool-id: uint, contributor: principal }
+  { amount: uint, contributed-at: uint }
+)
+
+;; Track user pool participation
+(define-map user-pool-count
+  { user: principal }
+  { created: uint, contributed: uint, received: uint }
 )
 
 (define-public (mint-tokens (amount uint) (recipient principal))
@@ -449,6 +491,186 @@
   )
 )
 
+;; Gift pool functions for collaborative gifting
+(define-public (create-gift-pool
+  (recipient principal)
+  (goal-amount uint)
+  (deadline uint)
+  (pool-type (string-ascii 20))
+  (message (string-ascii 280))
+)
+  (let (
+    (pool-id (var-get next-pool-id))
+    (current-height stacks-block-height)
+  )
+    ;; Validation checks
+    (asserts! (not (is-eq tx-sender recipient)) ERR_CANNOT_CREATE_POOL_FOR_SELF)
+    (asserts! (> goal-amount u0) ERR_INVALID_GOAL_AMOUNT)
+    (asserts! (> deadline current-height) ERR_INVALID_DEADLINE)
+    
+    ;; Create the gift pool
+    (map-set gift-pools
+      { pool-id: pool-id }
+      {
+        creator: tx-sender,
+        recipient: recipient,
+        goal-amount: goal-amount,
+        current-amount: u0,
+        deadline: deadline,
+        created-at: current-height,
+        is-funded: false,
+        is-expired: false,
+        contributor-count: u0,
+        pool-type: pool-type,
+        message: message
+      }
+    )
+    
+    ;; Update user pool counts
+    (update-user-pool-count tx-sender true false false)
+    (update-user-pool-count recipient false false true)
+    
+    ;; Update global counters
+    (var-set next-pool-id (+ pool-id u1))
+    (var-set total-pools-created (+ (var-get total-pools-created) u1))
+    
+    (ok pool-id)
+  )
+)
+
+(define-public (contribute-to-pool (pool-id uint) (amount uint))
+  (let (
+    (pool (unwrap! (map-get? gift-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+    (current-height stacks-block-height)
+    (existing-contribution (map-get? pool-contributions { pool-id: pool-id, contributor: tx-sender }))
+  )
+    ;; Validation checks
+    (asserts! (not (get is-funded pool)) ERR_POOL_ALREADY_FUNDED)
+    (asserts! (not (get is-expired pool)) ERR_POOL_EXPIRED)
+    (asserts! (< current-height (get deadline pool)) ERR_POOL_EXPIRED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (ft-get-balance gift-token tx-sender) amount) ERR_INSUFFICIENT_BALANCE)
+    
+    (let (
+      (new-current-amount (+ (get current-amount pool) amount))
+      (previous-contribution (match existing-contribution some-contribution (get amount some-contribution) u0))
+      (is-first-contribution (is-eq previous-contribution u0))
+      (goal-reached (>= new-current-amount (get goal-amount pool)))
+    )
+      ;; Transfer tokens to contract
+      (try! (ft-transfer? gift-token amount tx-sender (as-contract tx-sender)))
+      
+      ;; Update contribution record
+      (map-set pool-contributions
+        { pool-id: pool-id, contributor: tx-sender }
+        { amount: (+ previous-contribution amount), contributed-at: current-height }
+      )
+      
+      ;; Update pool with new amount and potentially funded status
+      (map-set gift-pools
+        { pool-id: pool-id }
+        (merge pool {
+          current-amount: new-current-amount,
+          is-funded: goal-reached,
+          contributor-count: (if is-first-contribution (+ (get contributor-count pool) u1) (get contributor-count pool))
+        })
+      )
+      
+      ;; Update user pool counts if first contribution
+      (if is-first-contribution
+        (update-user-pool-count tx-sender false true false)
+        true
+      )
+      
+      ;; If goal reached, transfer to recipient and update stats
+      (if goal-reached
+        (begin
+          (try! (as-contract (ft-transfer? gift-token new-current-amount tx-sender (get recipient pool))))
+          (var-set total-pools-funded (+ (var-get total-pools-funded) u1))
+        )
+        true
+      )
+      
+      (ok { contributed-amount: amount, pool-funded: goal-reached, total-raised: new-current-amount })
+    )
+  )
+)
+
+(define-public (claim-pool-refund (pool-id uint))
+  (let (
+    (pool (unwrap! (map-get? gift-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+    (contribution (unwrap! (map-get? pool-contributions { pool-id: pool-id, contributor: tx-sender }) ERR_NO_CONTRIBUTION_FOUND))
+    (current-height stacks-block-height)
+  )
+    ;; Validation checks
+    (asserts! (not (get is-funded pool)) ERR_GOAL_ALREADY_REACHED)
+    (asserts! (>= current-height (get deadline pool)) ERR_POOL_NOT_EXPIRED)
+    (asserts! (> (get amount contribution) u0) ERR_NO_CONTRIBUTION_FOUND)
+    
+    (let (
+      (refund-amount (get amount contribution))
+    )
+      ;; Transfer refund to contributor
+      (try! (as-contract (ft-transfer? gift-token refund-amount tx-sender tx-sender)))
+      
+      ;; Remove contribution record
+      (map-delete pool-contributions { pool-id: pool-id, contributor: tx-sender })
+      
+      ;; Update pool to mark as expired if not already
+      (if (not (get is-expired pool))
+        (map-set gift-pools
+          { pool-id: pool-id }
+          (merge pool { is-expired: true })
+        )
+        true
+      )
+      
+      (ok refund-amount)
+    )
+  )
+)
+
+(define-public (close-expired-pool (pool-id uint))
+  (let (
+    (pool (unwrap! (map-get? gift-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+    (current-height stacks-block-height)
+  )
+    ;; Validation checks
+    (asserts! (not (get is-funded pool)) ERR_GOAL_ALREADY_REACHED)
+    (asserts! (>= current-height (get deadline pool)) ERR_POOL_NOT_EXPIRED)
+    
+    ;; Mark pool as expired
+    (map-set gift-pools
+      { pool-id: pool-id }
+      (merge pool { is-expired: true })
+    )
+    
+    (ok true)
+  )
+)
+
+;; Helper function to update user pool counts
+(define-private (update-user-pool-count (user principal) (is-creator bool) (is-contributor bool) (is-recipient bool))
+  (let (
+    (current-count (default-to { created: u0, contributed: u0, received: u0 } 
+                               (map-get? user-pool-count { user: user })))
+  )
+    (map-set user-pool-count
+      { user: user }
+      (if is-creator
+        (merge current-count { created: (+ (get created current-count) u1) })
+        (if is-contributor
+          (merge current-count { contributed: (+ (get contributed current-count) u1) })
+          (if is-recipient
+            (merge current-count { received: (+ (get received current-count) u1) })
+            current-count
+          )
+        )
+      )
+    )
+  )
+)
+
 (define-private (update-user-gift-count (user principal) (is-sender bool) (is-claim bool))
   (let (
     (current-count (default-to { sent: u0, received: u0, claimed: u0 } 
@@ -581,3 +803,76 @@
     false
   )
 )
+
+;; Gift pool read-only functions
+(define-read-only (get-gift-pool (pool-id uint))
+  (map-get? gift-pools { pool-id: pool-id })
+)
+
+(define-read-only (get-pool-contribution (pool-id uint) (contributor principal))
+  (map-get? pool-contributions { pool-id: pool-id, contributor: contributor })
+)
+
+(define-read-only (get-user-pool-stats (user principal))
+  (default-to { created: u0, contributed: u0, received: u0 } 
+              (map-get? user-pool-count { user: user }))
+)
+
+(define-read-only (get-pool-stats)
+  {
+    total-pools-created: (var-get total-pools-created),
+    total-pools-funded: (var-get total-pools-funded),
+    next-pool-id: (var-get next-pool-id)
+  }
+)
+
+(define-read-only (is-pool-active (pool-id uint))
+  (match (map-get? gift-pools { pool-id: pool-id })
+    pool (and
+           (not (get is-funded pool))
+           (not (get is-expired pool))
+           (< stacks-block-height (get deadline pool)))
+    false
+  )
+)
+
+(define-read-only (get-pool-progress (pool-id uint))
+  (match (map-get? gift-pools { pool-id: pool-id })
+    pool (some {
+           current-amount: (get current-amount pool),
+           goal-amount: (get goal-amount pool),
+           progress-percentage: (/ (* (get current-amount pool) u100) (get goal-amount pool)),
+           remaining-amount: (- (get goal-amount pool) (get current-amount pool)),
+           contributor-count: (get contributor-count pool),
+           deadline: (get deadline pool),
+           blocks-remaining: (if (> (get deadline pool) stacks-block-height) (- (get deadline pool) stacks-block-height) u0)
+         })
+    none
+  )
+)
+
+(define-read-only (can-contribute-to-pool (pool-id uint))
+  (match (map-get? gift-pools { pool-id: pool-id })
+    pool (and
+           (not (get is-funded pool))
+           (not (get is-expired pool))
+           (< stacks-block-height (get deadline pool)))
+    false
+  )
+)
+
+(define-read-only (can-claim-refund (pool-id uint) (contributor principal))
+  (match (map-get? gift-pools { pool-id: pool-id })
+    pool (match (map-get? pool-contributions { pool-id: pool-id, contributor: contributor })
+           contribution (and
+                          (not (get is-funded pool))
+                          (>= stacks-block-height (get deadline pool))
+                          (> (get amount contribution) u0))
+           false)
+    false
+  )
+)
+
+
+
+
